@@ -1,0 +1,65 @@
+name: lancerfunclub
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama_models:/root/.ollama
+    ports:
+      - "11434:11434"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  # Одноразовый сервис: docker compose --profile models run --rm ollama-pull
+  ollama-pull:
+    image: ollama/ollama:latest
+    profiles: ["models"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama"]
+    command: ["pull", "${LLM_MODEL:-hf.co/yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M}"]
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      LLM_BACKEND: ollama
+      LLM_BASE_URL: http://ollama:11434
+      LLM_MODEL: ${LLM_MODEL:-hf.co/yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-180}
+      LLM_RETRIES: ${LLM_RETRIES:-1}
+      APP_DB_PATH: /data/app.db
+      APP_LOG_CONTENT: ${APP_LOG_CONTENT:-0}
+      APP_FAKE_LLM: ${APP_FAKE_LLM:-0}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501,http://localhost:7860,http://127.0.0.1:7860}
+    volumes:
+      - backend_data:/data
+    depends_on:
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health?check_llm=false', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  ollama_models:
+  backend_data:
