@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py ./
 COPY backend ./backend
+COPY selector ./selector
 COPY llm ./llm
 COPY prompts ./prompts
 

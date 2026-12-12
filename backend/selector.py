@@ -1,145 +1,148 @@
+"""Выбор промпта: модуль участника 5 + резервная эвристика backend.
+
+Основной путь — ``selector.service.select_prompt``: классификация запроса,
+поиск кандидатов по форме, ранжирование по параметрам и резервный промпт.
+Если классификатор недоступен (нет LLM, таймаут, некорректный JSON), backend
+не падает, а использует эвристический подбор из ``backend.heuristic_selector``.
+
+Контракт для остального backend не меняется: ``select_prompt(...) -> Selection``.
+"""
+
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass, field
-from typing import Any, Iterable
+import logging
+from typing import Any
 
-AXES = ("form", "style", "sphere", "length")
-TAXONOMY_KEYS = {"form": "forms", "style": "styles", "sphere": "spheres", "length": "lengths"}
-DEFAULTS = {"form": "letter", "style": "neutral", "sphere": "general", "length": "standard"}
+from selector.fallback import build_fallback_prompt
+from selector.ranking import rank_candidates
+from selector.schemas import validate_params as validate_selector_params
+from selector.search import find_candidates
+from selector.service import select_prompt as selector_select_prompt
 
-# Порядок ослабления явных фильтров: сначала менее значимые оси.
-RELAX_ORDER = ("length", "sphere", "style", "form")
-
-# --- словари автоопределения -------------------------------------------------
-# Стемы сравниваются с началом слова: «письм» → «письмо», «письма», «письмом».
-
-FORM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("claim_response", ("ответ на претензи", "претензи")),
-    ("protocol", ("протокол", "совещан", "собран")),
-    ("commercial_offer", ("коммерческ", "оффер", "предложен")),
-    ("order", ("приказ", "распоряжен")),
-    ("application", ("заявлен", "отпуск", "увольнен", "перевод")),
-    ("report", ("отчет", "результат", "итог")),
-    ("memo", ("записк", "служебн", "докладн")),
-    ("letter", ("письм", "уведомл", "напомина", "обращен")),
+from .heuristic_selector import (
+    AXES,
+    DEFAULTS,
+    PromptNotFound,
+    Selection,
+    _normalize_choice,
+    detect_params,
+    prompts_to_map,
+    select_prompt as heuristic_select_prompt,
 )
 
-STYLE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("official", ("официальн", "уважаем", "настоящим", "прошу", "требуем", "приказ", "заявлен", "претензи", "уведомля", "распоряжен")),
-    ("friendly", ("дружелюбн", "привет", "давай", "подскаж", "будет здорово", "неформальн", "тепл")),
-    ("neutral", ("нейтральн", "рабоч", "сообщаем", "предлагаем", "уточняем", "партнер")),
-)
+logger = logging.getLogger("backend.selector")
 
-SPHERE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("it", ("ит", "it", "релиз", "спринт", "бэклог", "api", "деплой", "инцидент", "микросервис", "техдолг", "ревью", "код", "разработ", "сервер", "программ", "pr")),
-    ("finance", ("финанс", "оплат", "задолжен", "счет", "бюджет", "ндс", "платеж", "сверк", "фактур", "контрагент", "поставк", "денеж")),
-    ("legal", ("юрид", "претензи", "иск", "суд", "арбитраж", "нпа", "гк", "договор", "правов", "спор", "ответчик", "истец")),
-    ("hr", ("hr", "кадр", "сотрудник", "отпуск", "увольн", "прием", "ваканс", "резюм", "собеседован", "онбординг", "персонал", "штатн")),
-    ("education", ("образован", "студент", "вуз", "деканат", "стипенд", "семестр", "учебн", "школ", "академ")),
-    ("gov", ("госсектор", "государствен", "госорган", "тендер", "закупк", "бюджетн", "распоряжен", "постановлен", "регламент")),
-)
-
-LENGTH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("short", ("кратк", "коротк", "срочн", "быстро", "тезисн", "сжато")),
-    ("long", ("развернут", "подробн", "детальн", "обстоятельн", "длинн", "полно")),
-    ("standard", ("стандартн", "обычн")),
-)
-
-_WORD_RE = re.compile(r"[a-zа-я0-9+#./-]+")
+__all__ = [
+    "AXES",
+    "DEFAULTS",
+    "PromptNotFound",
+    "Selection",
+    "detect_params",
+    "select_prompt",
+]
 
 
-class PromptNotFound(LookupError):
-    """В базе нет промпта, подходящего под запрос."""
-
-
-@dataclass
-class Selection:
-    entry: dict[str, Any]
-    params: dict[str, str]
-    sources: dict[str, str]
-    relaxed: list[str] = field(default_factory=list)
-
-
-def _normalize(text: str) -> str:
-    return (text or "").casefold().replace("ё", "е")
-
-
-def _tokenize(text: str) -> list[str]:
-    return _WORD_RE.findall(_normalize(text))
-
-
-def _stem_count(tokens: list[str], text: str, stems: Iterable[str]) -> int:
-    count = 0
-    for stem in stems:
-        stem = _normalize(stem)
-        if " " in stem:
-            if stem in text:
-                count += 1
-        elif len(stem) <= 2:
-            if stem in tokens or any(token.startswith(stem + "-") for token in tokens):
-                count += 1
-        elif any(token.startswith(stem) for token in tokens):
-            count += 1
-    return count
-
-
-def _best_rule(text: str, tokens: list[str], rules, priority: list[str] | None = None) -> str | None:
-    scores = {rule_id: _stem_count(tokens, text, stems) for rule_id, stems in rules}
-    if not any(scores.values()):
-        return None
-    order = priority or [rule_id for rule_id, _ in rules]
-    return max(order, key=lambda rule_id: (scores.get(rule_id, 0), -order.index(rule_id)))
-
-
-def detect_params(text: str, taxonomy: dict[str, Any] | None = None) -> dict[str, str | None]:
-    """Автоопределение параметров по тексту запроса.
-
-    Это упрощённая заглушка модуля участника 5 (эвристики по ключевым словам).
-    Контракт: вернуть значения осей или None, если ось не определена.
-    """
-    normalized = _normalize(text)
-    tokens = _tokenize(text)
-
-    sphere_priority = None
-    if taxonomy:
-        sphere_priority = [item["id"] for item in taxonomy.get("spheres", []) if item.get("id") != "general"]
-
+def _explicit_axes(
+    form: str | None,
+    style: str | None,
+    sphere: str | None,
+    length: str | None,
+) -> dict[str, str]:
+    requested = {"form": form, "style": style, "sphere": sphere, "length": length}
     return {
-        "form": _best_rule(normalized, tokens, FORM_RULES),
-        "style": _best_rule(normalized, tokens, STYLE_RULES),
-        "sphere": _best_rule(normalized, tokens, SPHERE_RULES, sphere_priority),
-        "length": _best_rule(normalized, tokens, LENGTH_RULES, ["short", "long", "standard"]),
+        axis: value
+        for axis, raw in requested.items()
+        if (value := _normalize_choice(raw)) != "auto"
     }
 
 
-def _meta(entry: dict[str, Any]) -> dict[str, Any]:
-    return entry.get("meta") or {}
+def _selection_from_result(result: dict[str, Any], explicit: dict[str, str]) -> Selection:
+    """Привести ответ модуля участника 5 к контракту backend."""
+    entry = result.get("prompt") or {}
+    selector_params = result.get("params") or {}
+    meta = entry.get("meta") or {}
+
+    params: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    for axis in AXES:
+        value = str(meta.get(axis) or selector_params.get(axis) or DEFAULTS[axis])
+        params[axis] = value
+        if axis in explicit:
+            sources[axis] = "explicit" if value == explicit[axis] else "fallback"
+        elif selector_params.get(axis):
+            sources[axis] = "auto" if value == selector_params[axis] else "fallback"
+        else:
+            sources[axis] = "default" if value == DEFAULTS[axis] else "fallback"
+
+    relaxed = [axis for axis in AXES if axis in explicit and params[axis] != explicit[axis]]
+
+    return Selection(
+        entry=entry,
+        params=params,
+        sources=sources,
+        relaxed=relaxed,
+        method=str(result.get("method") or "ranked"),
+        score=result.get("score"),
+        alternatives=list(result.get("alternatives") or []),
+    )
 
 
-def _text_score(entry: dict[str, Any], tokens: list[str]) -> float:
-    parts = [
-        str(entry.get("id") or ""),
-        str(_meta(entry).get("description") or ""),
-        " ".join(str(tag) for tag in _meta(entry).get("tags") or []),
-        str(_meta(entry).get("use_when") or ""),
-    ]
-    haystack = _normalize(" ".join(parts))
-    prefixes = {token[:6] for token in tokens if len(token) >= 6}
-    overlap = sum(1 for prefix in prefixes if prefix in haystack)
-    return min(overlap, 5) * 0.5
+def _select_explicit(explicit: dict[str, str], prompts: dict[str, dict[str, Any]]) -> Selection:
+    """Явные параметры без вызова LLM: поиск и ранжирование участника 5."""
+    params = validate_selector_params(explicit)
+    candidates = find_candidates(params, prompts)
+    ranked = rank_candidates(params, candidates, manual=explicit)
+
+    if ranked:
+        best = ranked[0]
+        return _selection_from_result(
+            {
+                "params": params,
+                "prompt": best["prompt"],
+                "score": best["score"],
+                "method": "exact" if best["score"] == 100 else "ranked",
+                "alternatives": [
+                    {"id": item["id"], "score": item["score"]}
+                    for item in ranked[1:3]
+                ],
+            },
+            explicit,
+        )
+
+    # Комбинации нет в базе — используем резервный промпт участника 5.
+    return _selection_from_result(
+        {
+            "params": params,
+            "prompt": build_fallback_prompt(params),
+            "score": None,
+            "method": "fallback",
+            "alternatives": [],
+        },
+        explicit,
+    )
 
 
-def _score(entry: dict[str, Any], params: dict[str, str], tokens: list[str]) -> float:
-    meta = _meta(entry)
-    weights = {"form": 4.0, "style": 3.0, "sphere": 2.0, "length": 1.0}
-    score = sum(weight for axis, weight in weights.items() if meta.get(axis) == params[axis])
-    return score + _text_score(entry, tokens)
-
-
-def _normalize_choice(value: str | None) -> str:
-    value = (value or "auto").strip()
-    return "auto" if not value or value.casefold() == "auto" else value
+def _heuristic(
+    prompts: list[dict[str, Any]],
+    taxonomy: dict[str, Any] | None,
+    *,
+    form: str | None,
+    style: str | None,
+    sphere: str | None,
+    length: str | None,
+    text: str,
+) -> Selection:
+    selection = heuristic_select_prompt(
+        prompts,
+        taxonomy,
+        form=form,
+        style=style,
+        sphere=sphere,
+        length=length,
+        text=text,
+    )
+    selection.method = "heuristic"
+    return selection
 
 
 def select_prompt(
@@ -152,11 +155,15 @@ def select_prompt(
     sphere: str | None = "auto",
     length: str | None = "auto",
     text: str = "",
+    llm=None,
 ) -> Selection:
-    """Выбрать промпт: явный id → явные параметры → автоопределение → фильтры.
+    """Выбрать промпт: явный id → модуль участника 5 → эвристика.
 
-    Явные параметры пользователя имеют приоритет. Если точной комбинации нет,
-    фильтры ослабляются, а причина видна в ``relaxed``.
+    - ``prompt_id`` имеет наивысший приоритет и не требует вызова LLM.
+    - Если все четыре оси заданы явно, классификация не нужна: используются
+      поиск и ранжирование модуля участника 5.
+    - Иначе запрос классифицируется через LLM (модуль участника 5). При ошибке
+      классификации используется эвристический подбор backend.
     """
     if not prompts:
         raise PromptNotFound("база промптов пуста")
@@ -164,67 +171,71 @@ def select_prompt(
     if prompt_id:
         for entry in prompts:
             if entry.get("id") == prompt_id:
-                meta = _meta(entry)
+                meta = entry.get("meta") or {}
                 params = {axis: str(meta.get(axis) or DEFAULTS[axis]) for axis in AXES}
-                return Selection(entry, params, {axis: "prompt_id" for axis in AXES})
+                return Selection(
+                    entry=entry,
+                    params=params,
+                    sources={axis: "prompt_id" for axis in AXES},
+                    method="prompt_id",
+                )
         raise PromptNotFound(f"промпт не найден: {prompt_id}")
 
-    requested = {"form": form, "style": style, "sphere": sphere, "length": length}
-    explicit = {
-        axis: value
-        for axis, raw in requested.items()
-        if (value := _normalize_choice(raw)) != "auto"
-    }
+    explicit = _explicit_axes(form, style, sphere, length)
 
-    detected = detect_params(text, taxonomy)
-    params: dict[str, str] = {}
-    sources: dict[str, str] = {}
-    for axis in AXES:
-        if axis in explicit:
-            params[axis] = explicit[axis]
-            sources[axis] = "explicit"
-        elif detected.get(axis):
-            params[axis] = detected[axis]  # type: ignore[assignment]
-            sources[axis] = "auto"
-        else:
-            params[axis] = DEFAULTS[axis]
-            sources[axis] = "default"
+    # Все четыре оси выбраны вручную: классификация не нужна, используются
+    # поиск и ранжирование модуля участника 5 (LLM не вызывается).
+    if len(explicit) == len(AXES):
+        try:
+            return _select_explicit(explicit, prompts_to_map(prompts))
+        except (ValueError, KeyError, TypeError) as exc:
+            logger.warning(
+                "селектор: явные параметры не приняты (%s), использую эвристику",
+                type(exc).__name__,
+            )
+            return _heuristic(
+                prompts,
+                taxonomy,
+                form=form,
+                style=style,
+                sphere=sphere,
+                length=length,
+                text=text,
+            )
 
-    tokens = _tokenize(text)
-    applied = {axis for axis in explicit}
-    relaxed: list[str] = []
+    # Без LLM классификация невозможна — используем эвристику.
+    if llm is None:
+        return _heuristic(
+            prompts,
+            taxonomy,
+            form=form,
+            style=style,
+            sphere=sphere,
+            length=length,
+            text=text,
+        )
 
-    # Пытаемся соблюсти все явные фильтры. Если комбинации нет, ослабляем
-    # наименее значимую ось (length → sphere → style → form) и пробуем снова.
-    candidates: list[dict[str, Any]] = []
-    while True:
-        candidates = [
-            entry
-            for entry in prompts
-            if all(_meta(entry).get(axis) == explicit[axis] for axis in applied)
-        ]
-        if candidates or not applied:
-            break
-        axis = next(axis for axis in RELAX_ORDER if axis in applied)
-        applied.discard(axis)
-        relaxed.append(axis)
+    try:
+        result = selector_select_prompt(
+            text,
+            manual=explicit or None,
+            llm=llm,
+            prompts=prompts_to_map(prompts),
+        )
+    except Exception as exc:  # noqa: BLE001 — классификатор не должен ломать генерацию
+        # В лог попадает только тип ошибки: текст запроса конфиденциальный.
+        logger.warning(
+            "селектор недоступен (%s), использую эвристику",
+            type(exc).__name__,
+        )
+        return _heuristic(
+            prompts,
+            taxonomy,
+            form=form,
+            style=style,
+            sphere=sphere,
+            length=length,
+            text=text,
+        )
 
-    if not candidates:
-        candidates = list(prompts)
-
-    best = max(candidates, key=lambda entry: _score(entry, params, tokens))
-    best_meta = _meta(best)
-
-    effective: dict[str, str] = {}
-    effective_sources: dict[str, str] = {}
-    for axis in AXES:
-        value = str(best_meta.get(axis) or params[axis])
-        effective[axis] = value
-        if axis in explicit:
-            effective_sources[axis] = "explicit" if value == explicit[axis] else "fallback"
-        elif detected.get(axis):
-            effective_sources[axis] = "auto" if value == detected[axis] else "fallback"
-        else:
-            effective_sources[axis] = "default" if value == DEFAULTS[axis] else "fallback"
-
-    return Selection(best, effective, effective_sources, relaxed)
+    return _selection_from_result(result, explicit)

@@ -10,7 +10,8 @@ backend/
 ├── schemas.py           # Pydantic-модели запросов/ответов
 ├── db.py                # SQLite: промпты, история запросов
 ├── deps.py              # зависимости FastAPI
-├── selector.py          # выбор промпта (заглушка модуля участника 5)
+├── selector.py          # интеграция с модулем выбора промпта (участник 5)
+├── heuristic_selector.py # резервный эвристический подбор промпта
 ├── text_processing.py   # постобработка ответа модели
 ├── fake_llm.py          # демо-заглушка LLM (APP_FAKE_LLM=1)
 ├── routers/
@@ -23,6 +24,9 @@ backend/
 
 - `POST /generate` — сквозной пайплайн:
   запрос → выбор промпта → подстановка плейсхолдеров → локальная LLM → постобработка.
+  Выбор выполняет модуль участника 5 (`selector/`): классификация запроса через
+  LLM, поиск кандидатов, ранжирование и резервный промпт. Если классификатор
+  недоступен, используется эвристический подбор backend.
   Явные параметры (`form`, `style`, `sphere`, `length`, `prompt_id`) имеют приоритет
   над автоопределением.
 - `POST /edit` — промпт-редактор из `prompts/editor.json`.
@@ -102,8 +106,23 @@ python llm/check_model.py
 
 Ответ содержит готовый текст, выбранный промпт, определённые параметры,
 источники параметров (`explicit` / `auto` / `default` / `fallback` / `prompt_id`),
-статистику генерации и список применённых чисток. Это позволяет интерфейсу
-показывать, что именно выбрала система.
+статистику генерации и список применённых чисток. Поле `selection` показывает,
+как именно выбран промпт:
+
+```json
+{
+  "selection": {
+    "method": "exact",
+    "score": 100,
+    "alternatives": [{"id": "letter_neutral_general_short", "score": 75}],
+    "relaxed": []
+  }
+}
+```
+
+`method`: `exact` — полное совпадение параметров, `ranked` — лучший по баллам,
+`fallback` — резервный промпт модуля участника 5, `heuristic` — резервный
+эвристический подбор backend, `prompt_id` — промпт выбран пользователем.
 
 ### `POST /edit`
 
@@ -148,6 +167,42 @@ python llm/check_model.py
 
 ## База данных и конфиденциальность
 
+Схема SQLite (создаётся автоматически при старте):
+
+```sql
+CREATE TABLE prompts (
+    id          TEXT PRIMARY KEY,
+    form        TEXT NOT NULL,
+    style       TEXT NOT NULL,
+    sphere      TEXT NOT NULL,
+    length      TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    data        TEXT NOT NULL,          -- JSON промпта целиком
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX idx_prompts_axes ON prompts (form, style, sphere, length);
+
+CREATE TABLE history (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at        TEXT NOT NULL,
+    endpoint          TEXT NOT NULL,    -- /generate или /edit
+    prompt_id         TEXT,
+    params            TEXT NOT NULL DEFAULT '{}',
+    duration_s        REAL NOT NULL DEFAULT 0,
+    output_tokens     INTEGER,
+    tokens_per_second REAL,
+    success           INTEGER NOT NULL DEFAULT 1,
+    error             TEXT,
+    content           TEXT              -- NULL при APP_LOG_CONTENT=0
+);
+CREATE INDEX idx_history_created_at ON history (created_at);
+```
+
+`prompts.data` хранит полный JSON промпта (метаданные, system, user_template,
+few-shot, ограничения), а колонки `form/style/sphere/length` нужны для быстрой
+фильтрации без разбора JSON.
+
 При первом старте SQLite создаётся и заполняется промптами из
 `prompts/data/prompts.json`. Новые промпты из файла добавляются при следующих
 стартах, существующие записи не перезаписываются — правки через API сохраняются.
@@ -160,10 +215,16 @@ python llm/check_model.py
 
 - **Участник 4 (LLM):** используется `llm.llm_module.generate_document`,
   `edit_text`, `LLMGenerator`; обработка ошибок/таймаутов уже подключена.
-- **Участник 5 (выбор промпта):** сейчас `backend/selector.py` — эвристическая
-  заглушка с тем же контрактом, что нужен backend. Заменить нужно только
-  `select_prompt(...)`; она возвращает `Selection(entry, params, sources, relaxed)`.
-  Явные параметры пользователя уже передаются в неё и имеют приоритет.
+- **Участник 5 (выбор промпта):** подключён модуль `selector/`:
+  `selector.service.select_prompt(query, manual=..., llm=..., prompts=...)`.
+  Backend передаёт явные параметры пользователя как `manual` — они имеют
+  приоритет над классификацией. Если все четыре оси заданы явно, классификация
+  через LLM не вызывается: используются `find_candidates` + `rank_candidates`,
+  а при отсутствии подходящего промпта — `build_fallback_prompt`.
+  При ошибке классификатора (нет LLM, таймаут, некорректный JSON) backend
+  переключается на `backend/heuristic_selector.py` и продолжает работу.
+  Контракт для остального backend — `Selection(entry, params, sources, relaxed,
+  method, score, alternatives)`.
 - **Участник 2 (промпты):** база читается из `prompts/data/prompts.json`,
   классификатор — из `prompts/data/taxonomy.json`, редактор — из `prompts/editor.json`.
 - **Участник 1 (интерфейс):** OpenAPI и CORS готовы; `GET /taxonomy` отдаёт
@@ -180,6 +241,8 @@ python -m pytest -q
 `pytest.ini` добавляет в путь `llm/`, поэтому вместе с backend-тестами
 запускаются и тесты модуля генерации. Тесты backend не требуют Ollama:
 используется подменённый `LLMGenerator`/`FakeLLM` и временная SQLite.
+Интеграция с селектором проверяется отдельно: точное совпадение, ранжирование,
+приоритет ручных параметров, резервный промпт и откат на эвристику.
 
 ## Docker
 
@@ -210,10 +273,11 @@ docker compose up --build backend
 ```
 
 Данные лежат в томах `backend_data` и `ollama_models`.
+Образ включает `backend/`, `selector/`, `llm/` и `prompts/`.
 
 ## Ограничения
 
 - SQLite рассчитан на один инстанс backend; для нескольких реплик нужен PostgreSQL.
-- Автовыбор промпта — заглушка участника 5 (эвристики по ключевым словам),
-  точность на датасете участника 3 ещё не измерена.
+- Автовыбор промпта выполняет модуль участника 5; точность на датасете участника 3
+  ещё не измерена. При недоступности классификатора работает резервная эвристика.
 - Аутентификации нет: API предполагается доступным только локально/в доверенной сети.
