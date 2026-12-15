@@ -79,12 +79,22 @@ class PostprocessInfo(BaseModel):
     chars: int
 
 
+class SelectionInfo(BaseModel):
+    """Как был выбран промпт (модуль участника 5 или резервная эвристика)."""
+
+    method: str = Field(description="exact | ranked | fallback | heuristic | prompt_id")
+    score: int | None = None
+    alternatives: list[dict[str, Any]] = Field(default_factory=list)
+    relaxed: list[str] = Field(default_factory=list)
+
+
 class GenerateResponse(BaseModel):
     text: str
     prompt_id: str
     prompt_meta: dict[str, Any]
     params: dict[str, str]
     sources: dict[str, str]
+    selection: SelectionInfo | None = None
     generation: GenerationStats
     postprocess: PostprocessInfo
     history_id: int | None = None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from llm.llm_module import GenerationResult
 
 from backend.config import Settings
+from backend.fake_llm import classify_query, extract_classification_query
 from backend.main import create_app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,6 +31,16 @@ class FakeLLM:
         return True
 
     def generate(self, prompt, system=None, preset="document", examples=None, **overrides):
+        if preset == "classify":
+            params = classify_query(extract_classification_query(str(prompt)))
+            return GenerationResult(
+                text=json.dumps(params, ensure_ascii=False),
+                model=self.model,
+                seconds=0.01,
+                prompt_tokens=len(str(prompt).split()),
+                output_tokens=4,
+            )
+
         self.calls.append(
             {
                 "prompt": prompt,

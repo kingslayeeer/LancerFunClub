@@ -140,6 +140,7 @@ def generate(
             sphere=sphere,
             length=length,
             text=task + "\n" + (req.draft or ""),
+            llm=llm,
         )
     except PromptNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -196,6 +197,12 @@ def generate(
         prompt_meta=selection.entry.get("meta") or {},
         params=selection.params,
         sources=selection.sources,
+        selection={
+            "method": selection.method,
+            "score": selection.score,
+            "alternatives": selection.alternatives,
+            "relaxed": selection.relaxed,
+        },
         generation={
             "model": result.model,
             "seconds": result.seconds,

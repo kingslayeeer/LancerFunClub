@@ -49,6 +49,7 @@ def main() -> None:
         timeout=TIMEOUT,
     ).json()
     check(generated["prompt_id"] == "letter_official_finance_standard", "выбран нужный промпт")
+    check(generated["selection"]["method"] in {"exact", "ranked"}, "селектор участника 5 выбрал промпт")
     check(bool(generated["text"].strip()), "документ сгенерирован")
     check("```" not in generated["text"], "постобработка убрала markdown-обёртку")
 
@@ -58,6 +59,21 @@ def main() -> None:
         timeout=TIMEOUT,
     ).json()
     check(auto["prompt_id"] == "letter_friendly_it_short", "автовыбор промпта работает")
+    check(auto["selection"]["method"] in {"exact", "ranked"}, "автовыбор идёт через селектор")
+
+    fallback = requests.post(
+        f"{BASE_URL}/generate",
+        json={
+            "task": "Коммерческое предложение для образовательного проекта",
+            "form": "commercial_offer",
+            "style": "neutral",
+            "sphere": "education",
+            "length": "long",
+        },
+        timeout=TIMEOUT,
+    ).json()
+    check(fallback["prompt_id"].startswith("fallback_"), "резервный промпт селектора работает")
+    check(fallback["selection"]["method"] == "fallback", "метод fallback виден в ответе")
 
     edited = requests.post(
         f"{BASE_URL}/edit",
