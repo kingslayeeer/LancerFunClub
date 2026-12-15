@@ -1,5 +1,9 @@
+import ipaddress
+import os
+import socket
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 import requests
 
@@ -16,6 +20,95 @@ class LLMTimeoutError(LLMError):
 
 class LLMUnavailableError(LLMError):
     pass
+
+
+class LLMExternalHostError(LLMError):
+    """Попытка подключиться к не-local серверу модели.
+
+    Конфиденциальность: пользовательские тексты не должны уходить во внешние
+    сервисы, поэтому разрешены только loopback/private-адреса и хосты из
+    явного белого списка (переменная LLM_ALLOWED_HOSTS).
+    """
+
+
+# Хосты, которым доверяем без DNS-проверки: имена сервисов из docker-compose
+# и имя хоста Docker Desktop. Список расширяется через LLM_ALLOWED_HOSTS.
+_DEFAULT_ALLOWED_HOSTS = "ollama,host.docker.internal"
+
+
+def _allowed_host_names():
+    raw = os.getenv("LLM_ALLOWED_HOSTS", _DEFAULT_ALLOWED_HOSTS)
+    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+
+
+# Локальные сети: loopback, RFC1918, link-local, docker/внутренние сети.
+# Не полагаемся на ip.is_private: в новых версиях Python он включает
+# нероутящиеся, но внешние диапазоны (TEST-NET и т.п.).
+_LOCAL_NETWORKS = tuple(
+    ipaddress.ip_network(n)
+    for n in (
+        "127.0.0.0/8",      # loopback IPv4
+        "10.0.0.0/8",       # RFC1918
+        "172.16.0.0/12",    # RFC1918, сюда попадают сети docker-compose
+        "192.168.0.0/16",   # RFC1918
+        "169.254.0.0/16",   # link-local
+        "::1/128",          # loopback IPv6
+        "fc00::/7",         # unique local IPv6
+        "fe80::/10",        # link-local IPv6
+    )
+)
+
+
+def _ip_is_local(ip_str):
+    ip = ipaddress.ip_address(ip_str)
+    return any(ip in net for net in _LOCAL_NETWORKS)
+
+
+def check_local_base_url(base_url):
+    """Проверяет, что base_url указывает на локальный сервер модели.
+
+    Разрешено: localhost, loopback (127.x, ::1), частные сети (10.x, 172.16-31.x,
+    192.168.x, docker-сети), хосты из LLM_ALLOWED_HOSTS, а также имена,
+    которые резолвятся только в локальные адреса (docker-compose сеть).
+    Всё остальное блокируется с LLMExternalHostError.
+    """
+    parsed = urlparse(base_url if "://" in base_url else "http://" + base_url)
+    host = (parsed.hostname or "").strip("[]").lower()
+    if not host:
+        raise LLMExternalHostError(
+            f"не могу определить хост в LLM_BASE_URL={base_url!r}; "
+            "укажите адрес вида http://localhost:11434"
+        )
+    if host == "localhost" or host.endswith(".localhost"):
+        return
+    if host in _allowed_host_names():
+        return
+    try:
+        if _ip_is_local(host):
+            return
+        raise LLMExternalHostError(
+            f"LLM_BASE_URL={base_url!r} указывает на внешний адрес {host}. "
+            "Отправка пользовательских текстов во внешние сервисы запрещена. "
+            "Используйте локальный сервер модели (Ollama / llama.cpp)."
+        )
+    except ValueError:
+        pass  # это не IP, а доменное имя — проверяем через DNS
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        raise LLMExternalHostError(
+            f"хост {host!r} из LLM_BASE_URL не резолвится — нельзя проверить, "
+            "что он локальный. Добавьте его в LLM_ALLOWED_HOSTS, если это "
+            "доверенный локальный сервис (например, из docker-compose)."
+        )
+    ips = {info[4][0] for info in infos}
+    if ips and all(_ip_is_local(ip) for ip in ips):
+        return
+    raise LLMExternalHostError(
+        f"LLM_BASE_URL={base_url!r} указывает на внешний сервер {host} "
+        f"({', '.join(sorted(ips)) or 'нет адресов'}). Отправка пользовательских "
+        "текстов во внешние сервисы запрещена."
+    )
 
 
 @dataclass
@@ -44,6 +137,9 @@ class LLMGenerator:
 
         if self.backend not in ("ollama", "openai"):
             raise ValueError("backend: ollama или openai")
+
+        # конфиденциальность: разрешаем только локальный сервер модели
+        check_local_base_url(self.base_url)
 
     def generate(self, prompt, system=None, preset="document", examples=None, **overrides):
         if not prompt or not prompt.strip():
@@ -131,7 +227,8 @@ class LLMGenerator:
         try:
             text = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            raise LLMError("странный ответ: " + str(data)[:200])
+            # тело ответа не включаем: оно может содержать текст пользователя
+            raise LLMError("сервер модели вернул ответ в неожиданном формате")
         usage = data.get("usage") or {}
         return GenerationResult(
             text=clean(text),
@@ -155,11 +252,12 @@ class LLMGenerator:
         if r.status_code == 404:
             raise LLMUnavailableError(f"модели {self.model} нет (ollama pull {self.model})")
         if r.status_code >= 400:
-            raise LLMError(f"ошибка {r.status_code}: {r.text[:200]}")
+            # тело ответа сервера не включаем: оно может содержать эхо промпта
+            raise LLMError(f"сервер модели ответил ошибкой {r.status_code}")
         try:
             return r.json(), sec
         except ValueError:
-            raise LLMError("ответ не json")
+            raise LLMError("сервер модели вернул не-JSON ответ")
 
 
 def clean(text):
