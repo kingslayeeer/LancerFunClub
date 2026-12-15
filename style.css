@@ -1,0 +1,10 @@
+.stApp { background: #f5f5f7; color: #292934; }
+.block-container { max-width: 900px; padding-top: 3rem; padding-bottom: 3rem; }
+.page-title { text-align: center; font-size: 2rem; color: #292934; margin-bottom: 1.5rem; }
+.st-key-creation { background: #71717b; border-radius: 30px; padding: 1.6rem; }
+.st-key-creation h3, .st-key-creation label p { color: white; }
+.st-key-creation textarea, .st-key-result_panel textarea { background: #fff; color: #292934; border-radius: 14px; }
+.st-key-creation [data-baseweb="select"] > div { background: white; color: #292934; border-radius: 12px; }
+.st-key-result_panel { background: white; border-radius: 24px; padding: 1.4rem; }
+button[kind="primary"] { background: #7864d9; border: 0; color: white; border-radius: 12px; min-height: 46px; }
+button[kind="primary"]:hover { background: #6552c1; color: white; }
